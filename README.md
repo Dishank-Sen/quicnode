@@ -57,12 +57,15 @@ import (
 func main() {
 	ctx := context.Background()
 
-	// Node A: server. Listens on 4242, handles requests.
+	// Node A: server. Uses an OS-assigned port and handles requests.
 	server, _ := node.NewNode(ctx, node.Config{
-		ListenAddr: "127.0.0.1:4242",
+		ListenAddr: "127.0.0.1:0",
 		QuicConfig: &quic.Config{},
 	})
-	server.Start()
+	if err := server.Start(); err != nil {
+		panic(err)
+	}
+	defer server.Stop()
 
 	server.HandleStream("echo", func(c node.StreamContext) {
 		c.Write([]byte("echo: " + string(c.Payload())))
@@ -70,12 +73,15 @@ func main() {
 
 	// Node B: client. Connects to A and sends a request.
 	client, _ := node.NewNode(ctx, node.Config{
-		ListenAddr: "127.0.0.1:4243",
+		ListenAddr: "127.0.0.1:0",
 		QuicConfig: &quic.Config{},
 	})
-	client.Start()
+	if err := client.Start(); err != nil {
+		panic(err)
+	}
+	defer client.Stop()
 
-	peer, err := client.OpenConn(ctx, "127.0.0.1:4242")
+	peer, err := client.OpenConn(ctx, server.Addr().String())
 	if err != nil {
 		panic(err)
 	}
@@ -151,7 +157,7 @@ node.HandleStream("sum", func(c node.StreamContext) {
 Send a request from the client side. `Send` returns a channel that yields each response frame the handler wrote; the channel is closed when the handler finishes:
 
 ```go
-peer, err := client.OpenConn(ctx, "127.0.0.1:4242")
+peer, err := client.OpenConn(ctx, server.Addr().String())
 if err != nil {
 	// handle
 }
@@ -175,7 +181,7 @@ Datagrams require `EnableDatagrams` in the QUIC config on **both** nodes:
 config := &quic.Config{EnableDatagrams: true}
 
 server, _ := node.NewNode(ctx, node.Config{
-	ListenAddr: "127.0.0.1:4242",
+	ListenAddr: "127.0.0.1:0",
 	QuicConfig: config,
 })
 
@@ -186,7 +192,7 @@ server.HandleDatagram("position", func(c node.DatagramContext) {
 ```
 
 ```go
-peer, _ := client.OpenConn(ctx, "127.0.0.1:4242")
+peer, _ := client.OpenConn(ctx, server.Addr().String())
 peer.SendDatagram("position", encodedPosition) // fire-and-forget
 ```
 
@@ -196,7 +202,7 @@ Set `RequireAuth: true` on **both** the node that serves and the node that dials
 
 ```go
 server, _ := node.NewNode(ctx, node.Config{
-	ListenAddr:  "127.0.0.1:4242",
+	ListenAddr:  "127.0.0.1:0",
 	QuicConfig:  &quic.Config{},
 	RequireAuth: true, // both sides must enable this
 })
@@ -247,6 +253,7 @@ The public API lives in the `node` package. The `types` package defines the even
 | `NewNode(ctx, cfg Config) (*Node, error)` | Creates a node. `ctx` controls lifetime (`nil` is rejected). Validates `cfg`. |
 | `(*Node) Start() error` | Binds UDP, creates the listener, spawns the accept loop. Non-blocking. Returns an error if the port is in use. **Must be called before `OpenConn`.** |
 | `(*Node) Stop() error` | Shuts down the node, closes all connections. Idempotent. |
+| `(*Node) Addr() net.Addr` | Returns the bound UDP address after a successful `Start`, or nil before then. |
 | `(*Node) Wait() error` | Blocks until shutdown or the first background error. Call after `Start()` to keep the process alive. |
 | `(*Node) HandleStream(route string, h StreamHandlerFunc)` | Registers a stream handler for `route`. |
 | `(*Node) HandleDatagram(route string, h DatagramHandlerFunc)` | Registers a datagram handler for `route`. |
@@ -291,14 +298,14 @@ Datagram handlers have no `Write` — datagrams are one-way.
 
 ```go
 type Config struct {
-	ListenAddr  string       // host:port to bind, e.g. "127.0.0.1:4242" or ":4242"
+	ListenAddr  string       // Local UDP address, e.g. "127.0.0.1:0" or ":4242"
 	QuicConfig  *quic.Config // REQUIRED QUIC transport settings
 	TlsConfig   *tls.Config  // OPTIONAL custom TLS; nil = auto-derived self-signed cert
 	RequireAuth bool         // enable Noise XX + TOFU authentication (default false)
 }
 ```
 
-Validation (`NewNode` returns an error for any of these): `ListenAddr` must be valid `host:port` with a port in `1–65535`; `QuicConfig` must be non-nil; a `nil` context is rejected.
+`NewNode` requires a non-nil context and `QuicConfig`. A port in `1–65535` requests that exact port. If it is occupied, `Start` returns an error that includes the address. A zero or omitted port asks the OS to assign one. After `Start` succeeds, read the assigned port with `Addr()`. When binding all interfaces, give remote peers a reachable host and the assigned port.
 
 ## Configuration
 
@@ -306,7 +313,7 @@ Validation (`NewNode` returns an error for any of these): `ListenAddr` must be v
 
 | Field | Type | Default | Description |
 | ----- | ---- | ------- | ----------- |
-| `ListenAddr` | `string` | none (required, validated) | Local UDP address to bind (`host:port`). `:4242` binds all interfaces. |
+| `ListenAddr` | `string` | `""` (all interfaces, OS-assigned port) | Local UDP address. Use `127.0.0.1:0` for an OS-assigned port on loopback or `:4242` for a fixed port on all interfaces. |
 | `QuicConfig` | `*quic.Config` | none (required) | QUIC transport configuration passed to `quic-go`. Set `EnableDatagrams: true` to use datagrams. |
 | `TlsConfig` | `*tls.Config` | `nil` (auto-derived) | **Optional** custom TLS configuration. Used by `Start()` and `OpenConn()`. When `nil`, a self-signed certificate is derived from the node's keypair and TLS verification is skipped. |
 | `RequireAuth` | `bool` | `false` | When true, require a Noise XX handshake and TOFU key verification on every connection, and expose peer identity to handlers. |

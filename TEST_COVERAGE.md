@@ -60,18 +60,17 @@ All edge cases and critical paths are covered for TLS certificate derivation fro
 - ✅ `TestNewNode_CancelledContext` - Cancelled context doesn't crash
 - ✅ `TestNewNode_ZeroValueConfig` - Zero-value config fails validation
 
-**Invalid Address Handling (5 subtests):**
-- ✅ `TestNewNode_InvalidListenAddr/empty_address` - Empty string
+**Invalid Address Handling (3 subtests):**
 - ✅ `TestNewNode_InvalidListenAddr/invalid_format` - Malformed address
-- ✅ `TestNewNode_InvalidListenAddr/missing_port` - No port number
 - ✅ `TestNewNode_InvalidListenAddr/invalid_port` - Port > 65535
 - ✅ `TestNewNode_InvalidListenAddr/negative_port` - Negative port
 
 **TLS Generation Integration:**
 - ✅ `TestNode_StartGeneratesTLSConfig` - Start() generates TLS internally
 - ✅ `TestNode_StartStopMultipleTimes` - Start/Stop idempotency
-- ✅ `TestNode_StartFailureCleanup` - Port conflict handling
-- ✅ `TestNode_OpenConnGeneratesTLS` - OpenConn() generates TLS internally
+- ✅ `TestNode_StartFailureCleanup` - Port conflict handling and reuse after shutdown
+- ✅ `TestNode_OmittedPort` - OS-assigned ports for wildcard and host-only addresses
+- ✅ `TestNode_OpenConnGeneratesTLS` - Concurrent starts on distinct OS-assigned ports and TLS connection via `Addr()`
 
 ---
 

@@ -8,7 +8,8 @@ import (
 
 // Config holds the configuration for a Node.
 type Config struct {
-	// ListenAddr is the local address to bind to (e.g., "127.0.0.1:4242" or ":4242").
+	// ListenAddr is the local UDP address (e.g., "127.0.0.1:0" or ":4242").
+	// An omitted or zero port lets the OS choose. An omitted host binds all interfaces.
 	ListenAddr string
 
 	// QuicConfig provides QUIC transport settings (required).

@@ -2,6 +2,10 @@ package node
 
 import (
 	"context"
+	"errors"
+	"net"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -88,7 +92,7 @@ func TestNode_StartStopMultipleTimes(t *testing.T) {
 	ctx := context.Background()
 
 	node, err := NewNode(ctx, Config{
-		ListenAddr: "127.0.0.1:18888",
+		ListenAddr: "127.0.0.1:0",
 		QuicConfig: &quic.Config{},
 	})
 	if err != nil {
@@ -192,9 +196,7 @@ func TestNewNode_InvalidListenAddr(t *testing.T) {
 		name string
 		addr string
 	}{
-		{"empty address", ""},
-		{"invalid format", "not-an-address"},
-		{"missing port", "127.0.0.1"},
+		{"invalid format", "[::1"},
 		{"invalid port", "127.0.0.1:99999"},
 		{"negative port", "127.0.0.1:-1"},
 	}
@@ -218,7 +220,7 @@ func TestNode_StartGeneratesTLSConfig(t *testing.T) {
 	ctx := context.Background()
 
 	node, err := NewNode(ctx, Config{
-		ListenAddr: "127.0.0.1:19999",
+		ListenAddr: "127.0.0.1:0",
 		QuicConfig: &quic.Config{},
 	})
 	if err != nil {
@@ -250,9 +252,9 @@ func TestNode_StartGeneratesTLSConfig(t *testing.T) {
 func TestNode_StartFailureCleanup(t *testing.T) {
 	ctx := context.Background()
 
-	// Create first node on specific port
+	// Keep the first node bound while starting the second.
 	node1, err := NewNode(ctx, Config{
-		ListenAddr: "127.0.0.1:17777",
+		ListenAddr: "127.0.0.1:0",
 		QuicConfig: &quic.Config{},
 	})
 	if err != nil {
@@ -264,19 +266,50 @@ func TestNode_StartFailureCleanup(t *testing.T) {
 	}
 	defer node1.Stop()
 
-	// Try to create second node on same port (should fail)
+	// Try to create a second node on the same port.
+	addr := node1.Addr().String()
 	node2, err := NewNode(ctx, Config{
-		ListenAddr: "127.0.0.1:17777",
+		ListenAddr: addr,
 		QuicConfig: &quic.Config{},
 	})
 	if err != nil {
 		t.Fatalf("Failed to create node2: %v", err)
 	}
+	defer node2.Stop()
 
-	err = node2.Start()
-	if err == nil {
-		node2.Stop()
-		t.Error("Expected error for port already in use")
+	if err := node2.Start(); !errors.Is(err, syscall.EADDRINUSE) || !strings.Contains(err.Error(), addr) {
+		t.Fatalf("Start error = %v, want address-in-use error for %s", err, addr)
+	}
+	if node2.Addr() != nil {
+		t.Fatal("Addr should be nil after a failed start")
+	}
+
+	if err := node1.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if err := node2.Start(); err != nil {
+		t.Fatalf("Start after releasing %s: %v", addr, err)
+	}
+	if got := node2.Addr().String(); got != addr {
+		t.Fatalf("Addr() = %s, want %s", got, addr)
+	}
+}
+
+func TestNode_OmittedPort(t *testing.T) {
+	for _, addr := range []string{"", ":0", "127.0.0.1", "127.0.0.1:"} {
+		t.Run(addr, func(t *testing.T) {
+			n, err := NewNode(context.Background(), Config{ListenAddr: addr, QuicConfig: &quic.Config{}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer n.Stop()
+			if err := n.Start(); err != nil {
+				t.Fatal(err)
+			}
+			if bound, ok := n.Addr().(*net.UDPAddr); !ok || bound.Port == 0 {
+				t.Fatalf("Addr() = %v, want an assigned UDP port", n.Addr())
+			}
+		})
 	}
 }
 
@@ -286,7 +319,7 @@ func TestNewNode_CancelledContext(t *testing.T) {
 	cancel() // Cancel immediately
 
 	node, err := NewNode(ctx, Config{
-		ListenAddr: "127.0.0.1:28006",
+		ListenAddr: "127.0.0.1:0",
 		QuicConfig: &quic.Config{},
 	})
 
@@ -300,10 +333,10 @@ func TestNewNode_CancelledContext(t *testing.T) {
 		t.Fatal("Node should not be nil")
 	}
 
-	// Start might fail or work depending on timing
-	// The important thing is no crash
-	node.Start()
-	node.Stop()
+	defer node.Stop()
+	if err := node.Start(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Start error = %v, want context.Canceled", err)
+	}
 }
 
 // Edge Case: Zero-value Config
@@ -325,7 +358,7 @@ func TestNode_OpenConnGeneratesTLS(t *testing.T) {
 
 	// Create server
 	server, err := NewNode(ctx, Config{
-		ListenAddr: "127.0.0.1:16666",
+		ListenAddr: "127.0.0.1:0",
 		QuicConfig: &quic.Config{},
 	})
 	if err != nil {
@@ -333,13 +366,9 @@ func TestNode_OpenConnGeneratesTLS(t *testing.T) {
 	}
 	defer server.Stop()
 
-	if err := server.Start(); err != nil {
-		t.Fatalf("Failed to start server: %v", err)
-	}
-
 	// Create client
 	client, err := NewNode(ctx, Config{
-		ListenAddr: "127.0.0.1:16667",
+		ListenAddr: "127.0.0.1:0",
 		QuicConfig: &quic.Config{},
 	})
 	if err != nil {
@@ -347,14 +376,35 @@ func TestNode_OpenConnGeneratesTLS(t *testing.T) {
 	}
 	defer client.Stop()
 
-	if err := client.Start(); err != nil {
-		t.Fatalf("Failed to start client: %v", err)
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	for _, n := range []*Node{server, client} {
+		go func() {
+			<-start
+			results <- n.Start()
+		}()
+	}
+	close(start)
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Error(err)
+		}
+	}
+	if t.Failed() {
+		return
 	}
 
-	time.Sleep(100 * time.Millisecond)
+	serverAddr := server.Addr().(*net.UDPAddr)
+	clientAddr := client.Addr().(*net.UDPAddr)
+	if serverAddr.Port == 0 || clientAddr.Port == 0 || serverAddr.Port == clientAddr.Port {
+		t.Fatalf("expected distinct assigned ports, got %s and %s", serverAddr, clientAddr)
+	}
+	if serverAddr.String() != server.listener.Addr().String() {
+		t.Fatalf("Addr() = %s, QUIC listener = %s", serverAddr, server.listener.Addr())
+	}
 
-	// OpenConn should generate TLS config internally
-	peer, err := client.OpenConn(ctx, "127.0.0.1:16666")
+	// OpenConn should generate TLS config internally.
+	peer, err := client.OpenConn(ctx, serverAddr.String())
 	if err != nil {
 		t.Fatalf("OpenConn failed (TLS generation error?): %v", err)
 	}

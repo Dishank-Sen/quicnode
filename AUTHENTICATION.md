@@ -14,7 +14,7 @@ When `Config.RequireAuth` is enabled:
 
 ```go
 node, err := node.NewNode(ctx, node.Config{
-    ListenAddr:  "127.0.0.1:4242",
+    ListenAddr:  "127.0.0.1:0",
     QuicConfig:  &quic.Config{},
     RequireAuth: true, // Enable Noise XX authentication
 })

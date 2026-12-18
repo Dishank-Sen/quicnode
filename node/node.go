@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/netip"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/Dishank-Sen/quicnode/internal/auth"
@@ -42,18 +44,20 @@ type Peer = connection.Peer
 
 // Node is a QUIC-based network node that can both accept connections and dial out to peers.
 // A node listens on a local address and maintains a connection pool to remote peers.
-type Node struct{
-	cfg Config
-	group  *errgroup.Group
-    gctx   context.Context
-	ctx context.Context
-	cancel context.CancelFunc
-	listener *quic.Listener
-	transport *quic.Transport
-	router *router.Router
-	udpConn *net.UDPConn
-	once sync.Once
-	events chan types.Event
+type Node struct {
+	cfg         Config
+	listenAddr  *net.UDPAddr
+	mu          sync.Mutex
+	group       *errgroup.Group
+	gctx        context.Context
+	ctx         context.Context
+	cancel      context.CancelFunc
+	listener    *quic.Listener
+	transport   *quic.Transport
+	router      *router.Router
+	udpConn     *net.UDPConn
+	once        sync.Once
+	events      chan types.Event
 	connections *connection.Connections
 
 	// Authentication (only initialized if RequireAuth is true)
@@ -62,25 +66,31 @@ type Node struct{
 
 // NewNode creates a new QUIC node with the given configuration.
 // The provided context controls the lifetime of the node - when cancelled, the node shuts down.
-// Config must include a valid ListenAddr, TlsConfig, and QuicConfig.
+// Config must include QuicConfig. An empty ListenAddr uses an OS-assigned port.
 // Returns error if configuration validation fails.
 //
 // Example:
-//   node, err := NewNode(ctx, Config{
-//       ListenAddr: "127.0.0.1:4242",
-//       TlsConfig:  tlsCfg,
-//       QuicConfig: &quic.Config{},
-//   })
-func NewNode(ctx context.Context, cfg Config) (*Node, error){
-	if ctx == nil{
+//
+//	node, err := NewNode(ctx, Config{
+//	    ListenAddr: "127.0.0.1:4242",
+//	    TlsConfig:  tlsCfg,
+//	    QuicConfig: &quic.Config{},
+//	})
+func NewNode(ctx context.Context, cfg Config) (*Node, error) {
+	if ctx == nil {
 		return nil, fmt.Errorf("context is nil")
 	}
 
 	g, gctx := errgroup.WithContext(ctx)
 	ctx, cancel := context.WithCancel(ctx)
-	if err := checkConfig(cfg); err != nil{
+	listenAddr, err := parseListenAddr(cfg.ListenAddr)
+	if err != nil {
 		cancel()
 		return nil, err
+	}
+	if cfg.QuicConfig == nil {
+		cancel()
+		return nil, fmt.Errorf("quic config is required")
 	}
 	r := router.NewRouter()
 
@@ -98,45 +108,44 @@ func NewNode(ctx context.Context, cfg Config) (*Node, error){
 	}
 
 	n := &Node{
-		cfg: cfg,
-		group: g,
-		gctx: gctx,
-		ctx: ctx,
-		cancel: cancel,
-		router: r,
-		events: events,
-		connections: connection.NewConnections(events, r, cfg.RequireAuth, keypair),
+		cfg:          cfg,
+		listenAddr:   listenAddr,
+		group:        g,
+		gctx:         gctx,
+		ctx:          ctx,
+		cancel:       cancel,
+		router:       r,
+		events:       events,
+		connections:  connection.NewConnections(events, r, cfg.RequireAuth, keypair),
 		localKeypair: keypair,
 	}
 
 	return n, nil
 }
 
-func checkConfig(cfg Config) error{
-	if err := validateListenAddr(cfg.ListenAddr); err != nil{
-		return err
-	}
-
-	if cfg.QuicConfig == nil{
-		return fmt.Errorf("quic config is required")
-	}
-
-	return nil
-}
-
-func validateListenAddr(addr string) error {
+func parseListenAddr(addr string) (*net.UDPAddr, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		return fmt.Errorf("invalid ListenAddr: %w", err)
+		host = addr
+		if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+			host = host[1 : len(host)-1]
+		}
+		if _, ipErr := netip.ParseAddr(host); ipErr != nil && strings.ContainsAny(addr, ":[]") {
+			return nil, fmt.Errorf("invalid ListenAddr: %w", err)
+		}
 	}
-
+	if port == "" {
+		port = "0"
+	}
 	p, err := strconv.Atoi(port)
-	if err != nil || p <= 0 || p > 65535 {
-		return fmt.Errorf("invalid port: %s", port)
+	if err != nil || p < 0 || p > 65535 {
+		return nil, fmt.Errorf("invalid port in ListenAddr %q", addr)
 	}
-
-	_ = host // host can be "", "0.0.0.0", "::", etc.
-	return nil
+	udpAddr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(host, strconv.Itoa(p)))
+	if err != nil {
+		return nil, fmt.Errorf("invalid ListenAddr %q: %w", addr, err)
+	}
+	return udpAddr, nil
 }
 
 // getTLSConfig returns the effective TLS configuration for this node.
@@ -154,17 +163,14 @@ func (n *Node) getTLSConfig() (*tls.Config, error) {
 // This method is non-blocking - it spawns goroutines for the accept loop and returns immediately.
 // Returns error if the listener cannot be created (e.g., port already in use).
 // The node will continue running until Stop() is called or the context is cancelled.
-func (n *Node) Start() error{
-	n.group.Go(func() error {
-		<-n.ctx.Done()
-		n.once.Do(n.shutdown)
-		return fmt.Errorf("node context cancelled")
-	})
-	addr := n.cfg.ListenAddr
-	host, portstr, err := net.SplitHostPort(addr)
-	port, err := strconv.Atoi(portstr)
-	if err != nil{
+func (n *Node) Start() error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if err := n.ctx.Err(); err != nil {
 		return err
+	}
+	if n.udpConn != nil {
+		return fmt.Errorf("node already started on %s", n.udpConn.LocalAddr())
 	}
 
 	tlsCfg, err := n.getTLSConfig()
@@ -172,31 +178,39 @@ func (n *Node) Start() error{
 		return fmt.Errorf("failed to generate TLS config: %w", err)
 	}
 
-	quicCfg := n.cfg.QuicConfig
-
-	udpConn, err := net.ListenUDP("udp", &net.UDPAddr{
-		IP: net.ParseIP(host),
-		Port: port,
-	})
-	if err != nil{
-		return err
-	}
-	n.udpConn = udpConn
-
-	n.transport = &quic.Transport{Conn: udpConn}
-
-	listener, err := n.transport.Listen(tlsCfg, quicCfg)
+	udpConn, err := net.ListenUDP("udp", n.listenAddr)
 	if err != nil {
-		n.once.Do(n.shutdown)
-		return err
+		return fmt.Errorf("failed to bind UDP listener on %q: %w", n.cfg.ListenAddr, err)
+	}
+	transport := &quic.Transport{Conn: udpConn}
+	listener, err := transport.Listen(tlsCfg, n.cfg.QuicConfig)
+	if err != nil {
+		_ = udpConn.Close()
+		return fmt.Errorf("failed to start QUIC listener on %s: %w", udpConn.LocalAddr(), err)
 	}
 
+	n.udpConn = udpConn
+	n.transport = transport
 	n.listener = listener
 
-	n.group.Go(func() error{
-		return n.acceptLoop()
+	log.Printf("node listening on %s", udpConn.LocalAddr())
+	n.group.Go(func() error {
+		<-n.ctx.Done()
+		n.once.Do(n.shutdown)
+		return fmt.Errorf("node context cancelled")
 	})
+	n.group.Go(n.acceptLoop)
 	return nil
+}
+
+// Addr returns the local UDP address after a successful Start, or nil before then.
+func (n *Node) Addr() net.Addr {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.udpConn == nil {
+		return nil
+	}
+	return n.udpConn.LocalAddr()
 }
 
 // Stop gracefully shuts down the node.
@@ -277,14 +291,15 @@ func (n *Node) HandleDatagram(route string, h datagram.HandlerFunc){
 // Context can be used to timeout the connection attempt.
 //
 // Example:
-//   peer, err := node.OpenConn(ctx, "127.0.0.1:4242")
-//   if err != nil {
-//       return err
-//   }
-//   respCh, _ := peer.Send("echo", []byte("hello"))
-func (n *Node) OpenConn(ctx context.Context, addr string) (*connection.Peer, error){
+//
+//	peer, err := node.OpenConn(ctx, "127.0.0.1:4242")
+//	if err != nil {
+//	    return err
+//	}
+//	respCh, _ := peer.Send("echo", []byte("hello"))
+func (n *Node) OpenConn(ctx context.Context, addr string) (*connection.Peer, error) {
 	desAddr, err := net.ResolveUDPAddr("udp", addr)
-	if err != nil{
+	if err != nil {
 		return nil, err
 	}
 
@@ -293,25 +308,31 @@ func (n *Node) OpenConn(ctx context.Context, addr string) (*connection.Peer, err
 		return nil, fmt.Errorf("failed to generate TLS config: %w", err)
 	}
 
-	return n.connections.OpenConn(ctx, n.transport, tlsCfg, n.cfg.QuicConfig, desAddr)
+	n.mu.Lock()
+	transport := n.transport
+	n.mu.Unlock()
+	if transport == nil {
+		return nil, fmt.Errorf("node must be started before opening a connection")
+	}
+	return n.connections.OpenConn(ctx, transport, tlsCfg, n.cfg.QuicConfig, desAddr)
 }
 
-func (n *Node) shutdown(){
-	log.Println("node shutting down")
-	// important: as listener error still keeps the udp socket open 
-	// and it may cause socket leak or port already in use issue later on.
+func (n *Node) shutdown() {
+	n.mu.Lock()
 	n.cancel()
-	
-	// close all connections
+	n.mu.Unlock()
+
+	log.Println("node shutting down")
 	n.connections.CloseAll()
-
 	if n.listener != nil {
-        _ = n.listener.Close()
-    }
-
+		_ = n.listener.Close()
+	}
+	if n.transport != nil {
+		_ = n.transport.Close()
+	}
 	if n.udpConn != nil {
-        _ = n.udpConn.Close()
-    }
+		_ = n.udpConn.Close()
+	}
 }
 
 // Wait blocks until the node's context is cancelled or an error occurs in a background goroutine.
